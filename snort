@@ -1,0 +1,90 @@
+#!/bin/zsh
+#
+# snort — one line and this Mac does not sleep, lid open or closed, until
+#         you hit Ctrl-C. Habit-forming. Not a real drug. Do not lick.
+#
+#   Sets:    disablesleep=1  (lid close no longer sleeps the machine)
+#            displaysleep=0  (screen never blanks on its own)
+#            caffeinate      (belt and braces: no idle/disk/system sleep)
+#
+#   Ctrl-C:  puts every one of those back exactly the way it found them.
+#
+emulate -L zsh
+setopt no_nomatch
+
+say() { print -r -- "snort: $*" }
+
+# ------------------------------------------------------------------- flavour
+hits=(
+  "oooooh yeah, that's the good stuff..."
+  "*sniiiiiff* — hoo. hoo boy. yeah."
+  "one fat line of pmset, straight to the dome."
+  "we are NOT sleeping tonight, baby."
+  "lid can shut. eyes cannot. let's go."
+  "cut, racked, snorted. lid's a suggestion now."
+)
+comedowns=(
+  "aaand it's gone. comedown initiated."
+  "...ok. ok. i can feel my face again."
+  "that's the last of it. tucking the Mac back into bed."
+  "crashing hard. the machine may dream once more."
+  "wiping the mirror. sleep re-enabled."
+)
+# Must run in the current shell — $RANDOM doesn't advance inside $( ).
+sayrand() { local -a a; a=( "${(@P)1}" ); say "$a[$(( RANDOM % $#a + 1 ))]" }
+spin=( '(o_o)' '(o_O)' '(O_O)' '(O_o)' )
+
+# ---------------------------------------------------------------- originals
+orig_disablesleep=$(pmset -g | awk '/SleepDisabled/ {print $2; exit}')
+[[ -n $orig_disablesleep ]] || orig_disablesleep=0
+orig_batt_disp=$(pmset -g custom | awk '/^Battery Power:/{s=1;next} /^AC Power:/{s=0} s && $1=="displaysleep" {print $2; exit}')
+orig_ac_disp=$(pmset -g custom   | awk '/^AC Power:/{s=1;next} s && $1=="displaysleep" {print $2; exit}')
+
+# ------------------------------------------------------------------ restore
+restored=0
+caff_pid=""
+keepalive_pid=""
+
+restore() {
+  (( restored )) && return
+  restored=1
+  print ""
+  [[ -n $caff_pid      ]] && kill $caff_pid      2>/dev/null
+  [[ -n $keepalive_pid ]] && kill $keepalive_pid 2>/dev/null
+  sudo pmset -a disablesleep $orig_disablesleep 2>/dev/null
+  [[ -n $orig_batt_disp ]] && sudo pmset -b displaysleep $orig_batt_disp 2>/dev/null
+  [[ -n $orig_ac_disp   ]] && sudo pmset -c displaysleep $orig_ac_disp   2>/dev/null
+  sayrand comedowns
+  say "  sober: disablesleep=$orig_disablesleep, displaysleep: battery=${orig_batt_disp:-?} ac=${orig_ac_disp:-?}"
+}
+trap 'restore; exit 130' INT TERM HUP
+trap 'restore' EXIT
+
+# --------------------------------------------------------------------- sudo
+# Grab credentials up front and keep them warm, so the restore on Ctrl-C
+# never stalls on a password prompt hours from now.
+say "ID please (sudo). the good stuff is behind the counter."
+sudo -v || { say "no ID, no product. beat it." ; exit 1; }
+( while kill -0 $$ 2>/dev/null; do sudo -n true 2>/dev/null; sleep 30; done ) &
+keepalive_pid=$!
+
+# --------------------------------------------------------------------- dose
+sudo pmset -a disablesleep 1 || { say "pmset said no. bad batch, nothing happened."; exit 1; }
+sudo pmset -a displaysleep 0
+caffeinate -dimsu & caff_pid=$!
+
+if ! pmset -g batt | grep -q "AC Power"; then
+  say "WARNING — you're on battery. It'll snort the whole charge and faceplant at 0%. Plug in, champ."
+fi
+
+sayrand hits
+say "(Ctrl-C when you've had enough)"
+
+# -------------------------------------------------------------------- vigil
+start=$SECONDS
+while true; do
+  t=$(( SECONDS - start ))
+  printf '\r  %s  wired for %02d:%02d:%02d   ' \
+    $spin[$(( t % $#spin + 1 ))] $(( t / 3600 )) $(( t % 3600 / 60 )) $(( t % 60 ))
+  sleep 1
+done
