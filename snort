@@ -4,15 +4,41 @@
 #         you hit Ctrl-C. Habit-forming. Not a real drug. Do not lick.
 #
 #   Sets:    disablesleep=1  (lid close no longer sleeps the machine)
-#            displaysleep=0  (screen never blanks on its own)
 #            caffeinate      (belt and braces: no idle/disk/system sleep)
 #
+#   The screen is still allowed to turn off on its normal timer — the
+#   machine keeps running underneath. `snort bright` also pins the display
+#   on (displaysleep=0), if you really want to stare at it.
+#
 #   Ctrl-C:  puts every one of those back exactly the way it found them.
+#
+#   Battery guard: unplugged and at or below $SNORT_MIN_BATT % (default 5),
+#   it sobers up on its own and exits, so the Mac sleeps normally instead
+#   of running flat and hard-powering-off with the settings still snorted.
+#
+#   Self-healing: the originals are written to a state file BEFORE anything
+#   is changed. If snort dies without cleaning up (kill -9, crash, reboot,
+#   sudo cache expired at the wrong moment), the next launch — or `snort sober`
+#   — restores from that file instead of trusting the current, already
+#   snorted, values.
+#
+#   Idempotent: running `snort` while one is already wired just says so and
+#   exits 0. Running `snort sober` when nothing needs restoring is a no-op.
+#
+#   Usage:   snort            get wired, screen may still turn off (Ctrl-C to sober up)
+#            snort bright     same, but the screen never blanks either
+#            snort sober      restore settings from the state file, if any
+#            snort status     show current settings and whether we're wired
 #
 emulate -L zsh
 setopt no_nomatch
 
-say() { print -r -- "snort: $*" }
+say() { print -r -- "$*" }
+
+state_dir=${XDG_STATE_HOME:-$HOME/.local/state}/snort
+state_file=$state_dir/originals
+min_batt=${SNORT_MIN_BATT:-5}
+bright=0
 
 # ------------------------------------------------------------------- flavour
 hits=(
@@ -22,6 +48,25 @@ hits=(
   "we are NOT sleeping tonight, baby."
   "lid can shut. eyes cannot. let's go."
   "cut, racked, snorted. lid's a suggestion now."
+  "WOO. ok. ok ok ok. who's sleeping? not this guy."
+  "my nose is numb and my uptime is INFINITE."
+  "sleep is for laptops that haven't met me."
+  "rack 'em. lid down, lights on, nobody goes home."
+  "hoooo that burns. good burn. keep-alive burn."
+  "I can taste colours and every one of them is awake."
+  "the lid is closed. the lid is a LIE. we ride."
+  "*wipes nose* what were we... right. no sleeping. ever."
+  "pupils: dilated. sleep timer: deleted."
+  "eight hours? never heard of her."
+  "this Mac has seen things. it will see MORE things."
+  "one more line and I'm basically a server."
+)
+battery_hits=(
+  "on battery?? bold. we'll snort the whole charge and faceplant at 0%."
+  "no cable, no rules. it'll ride this battery straight into the ground."
+  "unplugged and wired. this ends with an empty battery and no regrets."
+  "running on battery, champ. the charge is the product now."
+  "no charger? fine. we'll burn it all. every last percent."
 )
 comedowns=(
   "aaand it's gone. comedown initiated."
@@ -29,16 +74,87 @@ comedowns=(
   "that's the last of it. tucking the Mac back into bed."
   "crashing hard. the machine may dream once more."
   "wiping the mirror. sleep re-enabled."
+  "ugh. lights. why are there lights. going to bed."
+  "party's over. the lid means something again."
+  "sniff. ...sniff. yeah, no, that's it. i'm out."
+  "sober as a judge. a very tired judge."
+  "the Mac remembers how to sleep. i wish i did."
+  "back to factory feelings. nap time."
+  "comedown complete. pretend this never happened."
+)
+cutoffs=(
+  "battery at %s%%. cutting you off before the lights go out."
+  "%s%% left. that's the bottom of the bag. we're done here."
+  "%s%%. i'm calling it. sleep before you faceplant."
+  "%s%% battery. even I have limits. sobering up."
 )
 # Must run in the current shell — $RANDOM doesn't advance inside $( ).
 sayrand() { local -a a; a=( "${(@P)1}" ); say "$a[$(( RANDOM % $#a + 1 ))]" }
 spin=( '(o_o)' '(o_O)' '(O_O)' '(O_o)' )
 
-# ---------------------------------------------------------------- originals
-orig_disablesleep=$(pmset -g | awk '/SleepDisabled/ {print $2; exit}')
-[[ -n $orig_disablesleep ]] || orig_disablesleep=0
-orig_batt_disp=$(pmset -g custom | awk '/^Battery Power:/{s=1;next} /^AC Power:/{s=0} s && $1=="displaysleep" {print $2; exit}')
-orig_ac_disp=$(pmset -g custom   | awk '/^AC Power:/{s=1;next} s && $1=="displaysleep" {print $2; exit}')
+# ------------------------------------------------------------------- helpers
+cur_disablesleep() { pmset -g | awk '/SleepDisabled/ {print $2; exit}' }
+cur_batt_disp()    { pmset -g custom | awk '/^Battery Power:/{s=1;next} /^AC Power:/{s=0} s && $1=="displaysleep" {print $2; exit}' }
+cur_ac_disp()      { pmset -g custom | awk '/^AC Power:/{s=1;next} s && $1=="displaysleep" {print $2; exit}' }
+
+on_battery()  { ! pmset -g batt | grep -q "AC Power" }
+batt_pct()    { pmset -g batt | grep -o '[0-9]\{1,3\}%' | head -1 | tr -d % }
+
+# Is the pid recorded in the state file a live snort?
+state_pid_alive() {
+  [[ -n $state_pid ]] || return 1
+  kill -0 $state_pid 2>/dev/null || return 1
+  ps -o command= -p $state_pid 2>/dev/null | grep -q '[s]nort'
+}
+
+# Load state file into state_* vars. Returns 1 if there is none.
+load_state() {
+  [[ -r $state_file ]] || return 1
+  state_pid= state_disablesleep= state_batt_disp= state_ac_disp=
+  local k v
+  while IFS='=' read -r k v; do
+    case $k in
+      pid)          state_pid=$v ;;
+      disablesleep) state_disablesleep=$v ;;
+      batt_disp)    state_batt_disp=$v ;;
+      ac_disp)      state_ac_disp=$v ;;
+    esac
+  done < $state_file
+  return 0
+}
+
+write_state() {
+  mkdir -p $state_dir
+  # Atomic: never leave a half-written file for the next launch to trust.
+  print -r -- "pid=$$
+disablesleep=$orig_disablesleep
+batt_disp=$orig_batt_disp
+ac_disp=$orig_ac_disp" > $state_file.tmp.$$ && mv -f $state_file.tmp.$$ $state_file
+}
+
+# Apply a set of originals with pmset. Args: disablesleep batt_disp ac_disp
+apply() {
+  local ok=1
+  sudo pmset -a disablesleep $1 || ok=0
+  sudo pmset -b displaysleep $2 || ok=0
+  sudo pmset -c displaysleep $3 || ok=0
+  (( ok ))
+}
+
+# ----------------------------------------------------------------- originals
+# Read the originals from pmset — but if the live values look like a previous
+# snort that never came down (no state file to prove otherwise), don't
+# "preserve" the snorted state: fall back to macOS defaults and say so.
+read_originals() {
+  orig_disablesleep=$(cur_disablesleep); [[ -n $orig_disablesleep ]] || orig_disablesleep=0
+  orig_batt_disp=$(cur_batt_disp);       [[ -n $orig_batt_disp ]]    || orig_batt_disp=2
+  orig_ac_disp=$(cur_ac_disp);           [[ -n $orig_ac_disp ]]      || orig_ac_disp=10
+  if [[ $orig_disablesleep == 1 && $orig_batt_disp == 0 && $orig_ac_disp == 0 ]]; then
+    say "current settings already look snorted (disablesleep=1, displaysleep=0/0) and there's no state file."
+    say "not going to preserve that. will restore macOS defaults (0, 2, 10) on comedown."
+    orig_disablesleep=0 orig_batt_disp=2 orig_ac_disp=10
+  fi
+}
 
 # ------------------------------------------------------------------ restore
 restored=0
@@ -51,34 +167,90 @@ restore() {
   print ""
   [[ -n $caff_pid      ]] && kill $caff_pid      2>/dev/null
   [[ -n $keepalive_pid ]] && kill $keepalive_pid 2>/dev/null
-  sudo pmset -a disablesleep $orig_disablesleep 2>/dev/null
-  [[ -n $orig_batt_disp ]] && sudo pmset -b displaysleep $orig_batt_disp 2>/dev/null
-  [[ -n $orig_ac_disp   ]] && sudo pmset -c displaysleep $orig_ac_disp   2>/dev/null
-  sayrand comedowns
-  say "  sober: disablesleep=$orig_disablesleep, displaysleep: battery=${orig_batt_disp:-?} ac=${orig_ac_disp:-?}"
+  if apply $orig_disablesleep $orig_batt_disp $orig_ac_disp; then
+    rm -f $state_file
+    sayrand comedowns
+  else
+    say "pmset refused the comedown. state file kept at $state_file — run 'snort sober' to retry."
+  fi
 }
-trap 'restore; exit 130' INT TERM HUP
-trap 'restore' EXIT
+
+# Restore from a state file left behind by a dead snort. Returns 0 if there
+# was nothing to do or the restore succeeded.
+heal() {
+  load_state || { (( $1 )) && say "nothing to sober up from. you're clean."; return 0; }
+  if state_pid_alive; then
+    say "a snort is still wired (pid $state_pid). Ctrl-C that one, or kill $state_pid."
+    return 1
+  fi
+  say "found a comedown that never happened (pid $state_pid is gone). fixing that first."
+  sudo -v || { say "no ID, can't restore. beat it."; return 1; }
+  if apply $state_disablesleep $state_batt_disp $state_ac_disp; then
+    rm -f $state_file
+    say "  sober: disablesleep=$state_disablesleep, displaysleep: battery=$state_batt_disp ac=$state_ac_disp"
+    return 0
+  fi
+  say "pmset refused. state file kept at $state_file."
+  return 1
+}
+
+# -------------------------------------------------------------- subcommands
+case ${1:-} in
+  sober|--sober|restore)
+    heal 1; exit $? ;;
+  status|--status)
+    say "disablesleep=$(cur_disablesleep) displaysleep: battery=$(cur_batt_disp) ac=$(cur_ac_disp)"
+    if load_state; then
+      if state_pid_alive; then say "wired (pid $state_pid). originals: disablesleep=$state_disablesleep battery=$state_batt_disp ac=$state_ac_disp"
+      else                     say "STALE state file from pid $state_pid — run 'snort sober'."
+      fi
+    else
+      say "not wired. no state file."
+    fi
+    exit 0 ;;
+  -h|--help|help)
+    sed -n '2,/^emulate/p' $0 | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
+  bright|--bright|-d) bright=1 ;;
+  '') ;;
+  *) say "unknown argument: $1 (try: snort | snort bright | snort sober | snort status)"; exit 2 ;;
+esac
+
+# --------------------------------------------------------------- idempotent
+if load_state && state_pid_alive; then
+  say "already wired (pid $state_pid). one line at a time, champ."
+  exit 0
+fi
 
 # --------------------------------------------------------------------- sudo
 # Grab credentials up front and keep them warm, so the restore on Ctrl-C
 # never stalls on a password prompt hours from now.
 say "ID please (sudo). the good stuff is behind the counter."
 sudo -v || { say "no ID, no product. beat it." ; exit 1; }
+
+# ------------------------------------------------------------- self-healing
+# A stale state file means the last snort died mid-trip. Restore from it
+# before doing anything, so the originals we record below are the real ones.
+heal 0 || exit 1
+
+read_originals
+write_state || { say "can't write $state_file. not snorting blind."; exit 1; }
+
+trap 'restore; exit 130' INT TERM HUP
+trap 'restore' EXIT
+
 ( while kill -0 $$ 2>/dev/null; do sudo -n true 2>/dev/null; sleep 30; done ) &
 keepalive_pid=$!
 
 # --------------------------------------------------------------------- dose
 sudo pmset -a disablesleep 1 || { say "pmset said no. bad batch, nothing happened."; exit 1; }
-sudo pmset -a displaysleep 0
-caffeinate -dimsu & caff_pid=$!
-
-if ! pmset -g batt | grep -q "AC Power"; then
-  say "WARNING — you're on battery. It'll snort the whole charge and faceplant at 0%. Plug in, champ."
+if (( bright )); then
+  sudo pmset -a displaysleep 0
+  caffeinate -dimsu & caff_pid=$!
+else
+  caffeinate -ims & caff_pid=$!
 fi
 
-sayrand hits
-say "(Ctrl-C when you've had enough)"
+if on_battery; then sayrand battery_hits; else sayrand hits; fi
 
 # -------------------------------------------------------------------- vigil
 start=$SECONDS
@@ -86,5 +258,13 @@ while true; do
   t=$(( SECONDS - start ))
   printf '\r  %s  wired for %02d:%02d:%02d   ' \
     $spin[$(( t % $#spin + 1 ))] $(( t / 3600 )) $(( t % 3600 / 60 )) $(( t % 60 ))
+  if (( t % 30 == 0 )) && on_battery; then
+    pct=$(batt_pct)
+    if [[ -n $pct ]] && (( pct <= min_batt )); then
+      print ""
+      say "$(printf "$cutoffs[$(( RANDOM % $#cutoffs + 1 ))]" $pct)"
+      exit 0   # EXIT trap runs restore; Mac then sleeps normally
+    fi
+  fi
   sleep 1
 done
