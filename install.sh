@@ -5,13 +5,15 @@ set -e
 
 src=${0:A:h}/snort
 dest=/usr/local/bin/snort
+dest_dir=${dest:h}
 
-chmod +x $src
+chmod +x "$src"
 
-if [[ -w $(dirname $dest) ]]; then
-  ln -sf $src $dest
+if [[ -d $dest_dir && -w $dest_dir ]]; then
+  ln -sf "$src" "$dest"
 else
-  sudo ln -sf $src $dest
+  sudo mkdir -p "$dest_dir"
+  sudo ln -sf "$src" "$dest"
 fi
 
 print -r -- "linked $dest -> $src"
